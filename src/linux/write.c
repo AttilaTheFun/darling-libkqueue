@@ -27,7 +27,9 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <string.h>
+#include <poll.h>
 #include <unistd.h>
+#include <sys/eventfd.h>
 
 #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 
@@ -83,6 +85,38 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
     struct epoll_event * const ev = (struct epoll_event *) ptr;
 
     epoll_event_dump(ev);
+#ifdef DARLING
+    /* x86Sim: Linux reports a stream socket that was never connected as writable and hung up (TCP_CLOSE); XNU's
+     * sowriteable() is false for it (PR_CONNREQUIRED, not connected, no error). Network.framework took that EV_EOF as
+     * the flow failing (ENETDOWN). Dropped, as EVFILT_READ's (read.c). */
+    if ((ev->events & EPOLLHUP) && !(ev->events & EPOLLERR)) {
+        struct socket_state_4libkqueue st;
+        /* the event may also be stale: epoll_wait() took it before connect() and the connection is up by now
+         * (the socket no longer hangs up): that EOF is dropped too */
+        struct pollfd now = { .fd = src->kdata.kn_dupfd, .events = POLLIN | POLLOUT };
+        int stale = poll(&now, 1, 0) == 1 && !(now.revents & (POLLHUP | POLLERR));
+        /* ... or connect() completed between that poll() and this state (loopback connects at once): connected,
+         * this direction open and no error is not a hang-up either (else EV_EOF reached the program before the
+         * connection's own events: Network.framework failed a TLS flow to 127.0.0.1 or the host's own address with
+         * ENETDOWN, ~1 in 2) */
+        if (_socket_state_4libkqueue(src->kdata.kn_dupfd, &st) == 0
+                && (stale || ((st.state & ~SOSTATE_EVCONNINFO) == 0 && st.error == 0)
+                    || ((st.state & SOSTATE_ISCONNECTED) && !(st.state & (SOSTATE_ISDISCONNECTED | SOSTATE_CANTSENDMORE)) && st.error == 0))) {
+            dst->filter = EVFILT_DROP;
+            /* EV_DISPATCH/EV_ONESHOT (EPOLLONESHOT): epoll disarmed the descriptor for this event, which the program
+             * never sees, so it never re-enables it: arm it again, edge-triggered, so the hang-up doesn't fire again
+             * but the connection's readiness does (the program's EV_ENABLE restores the knote's own events) */
+            if (src->data.events & EPOLLONESHOT) {
+                struct epoll_event rearm;
+                memset(&rearm, 0, sizeof(rearm));
+                rearm.events = src->data.events | EPOLLET;
+                rearm.data.ptr = src;
+                (void) epoll_ctl(src->kn_epollfd, EPOLL_CTL_MOD, src->kdata.kn_dupfd, &rearm);
+            }
+            return (0);
+        }
+    }
+#endif
     kevent_int_to_64(&src->kev, dst);
 #if defined(HAVE_EPOLLRDHUP)
     if (ev->events & EPOLLRDHUP || ev->events & EPOLLHUP)
@@ -91,8 +125,7 @@ evfilt_socket_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
     if (ev->events & EPOLLHUP)
         dst->flags |= EV_EOF;
 #endif
-    if (ev->events & EPOLLERR)
-        dst->fflags = 1; /* FIXME: Return the actual socket error */
+    dst->fflags = linux_socket_eof_error(src, ev->events);
           
     /* On return, data contains the space remaining in the write buffer. */
     dst->data = write_space_avail(dst->ident);
@@ -108,9 +141,11 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
     if (linux_get_descriptor_type(kn) < 0)
         return (-1);
 
+#ifndef DARLING
     /* TODO: return EBADF? */
     if (kn->kn_flags & KNFL_REGULAR_FILE)
         return (-1);
+#endif
 
     /* Convert the kevent into an epoll_event */
     kn->data.events = EPOLLOUT;
@@ -124,6 +159,17 @@ evfilt_socket_knote_create(struct filter *filt, struct knote *kn)
     ev.events = kn->data.events;
     ev.data.ptr = kn;
 
+#ifdef DARLING
+    /* x86Sim: a regular file is always writable to XNU (EVFILT_WRITE on a vnode), but epoll refuses regular files
+     * (EPERM): the registration failed (kevent EBADF), so a dispatch write source on a file never fired.
+     * MultipeerConnectivity's resource receiver writes what arrives into its temporary file that way: the transfer
+     * stalled at 0 bytes ("XDataStreamCloseFromSender received but have more bytes to write") and the resource was
+     * never delivered. An eventfd stands in for the file: always writable (EPOLLOUT), as read.c's surrogate is always
+     * readable; the copyout reports 1 byte of space (no socket buffer to measure). */
+    if (kn->kn_flags & KNFL_REGULAR_FILE)
+        kn->kdata.kn_dupfd = eventfd(0, EFD_CLOEXEC);
+    else
+#endif
     /* Duplicate the fd to workaround epoll's poor design */
 	kn->kdata.kn_dupfd = _dup_4libkqueue(kn->kev.ident);
 

@@ -19,9 +19,21 @@
 struct map {
     size_t len;
     void **data;
-    size_t count;
-    int max_idx;
+    /* x86Sim Perf 2: one past the highest index ever made non-empty. kqmap is sized to the fd limit (524288 here)
+     * and kqueue_foreach (every fd close, every socket change) walked all of it: iosurfaced and metalhostd pass
+     * buffers as fds every frame, ~14% of a scroll's samples were this loop. Slots above hi are always empty, so
+     * map_foreach visits the same entries in the same order. Raised before the slot is stored. */
+    size_t hi;
 };
+
+static void
+map_raise_hi(struct map *m, int idx)
+{
+    size_t want = (size_t)idx + 1;
+    size_t cur = __atomic_load_n(&m->hi, __ATOMIC_RELAXED);
+    while (cur < want && !__atomic_compare_exchange_n(&m->hi, &cur, want, 1, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+        ;
+}
 
 struct map *
 map_new(size_t len)
@@ -49,8 +61,6 @@ map_new(size_t len)
     }
     dst->len = len;
 #endif
-    dst->count = 0;
-    dst->max_idx = -1;
 
     return (dst);
 }
@@ -75,11 +85,9 @@ map_insert(struct map *m, int idx, void *ptr)
     if (slowpath(idx < 0 || idx >= (int)m->len))
            return (-1);
 
+    map_raise_hi(m, idx);
     if (atomic_ptr_cas(&(m->data[idx]), 0, ptr) == NULL) {
         dbg_printf("inserted %p in location %d", ptr, idx);
-        m->count++;
-        if (idx > m->max_idx)
-            m->max_idx = idx;
         return (0);
     } else {
         dbg_printf("tried to insert a value into a non-empty location %d (value=%p)",
@@ -97,18 +105,6 @@ map_remove(struct map *m, int idx, void *ptr)
 
     if (atomic_ptr_cas(&(m->data[idx]), ptr, 0) == NULL) {
         dbg_printf("removed %p from location %d", ptr, idx);
-        if (m->count > 0)
-            m->count--;
-        if (idx == m->max_idx) {
-            int new_max = -1;
-            for (int i = idx - 1; i >= 0; i--) {
-                if (m->data[i] != NULL) {
-                    new_max = i;
-                    break;
-                }
-            }
-            m->max_idx = new_max;
-        }
         return (0);
     } else {
         dbg_printf("removal failed: location %d does not contain value %p", idx, m->data[idx]);
@@ -124,6 +120,8 @@ map_replace(struct map *m, int idx, void *oldp, void *newp)
     if (slowpath(idx < 0 || idx >= (int)m->len))
            return (-1);
 
+    if (newp)
+        map_raise_hi(m, idx);
     tmp = atomic_ptr_cas(&(m->data[idx]), oldp, newp);
     if (tmp == oldp) {
         dbg_printf("replaced value %p in location %d with value %p",
@@ -148,11 +146,11 @@ map_lookup(struct map *m, int idx)
 void
 map_foreach(struct map *m, void(*cb)(int, void*, void*), void* private)
 {
-    if (m->count == 0 || m->max_idx < 0)
-        return;
-
-    int max = m->max_idx;
-    for (int i = 0; i <= max && i < (int)m->len; i++) {
+    int i;
+    size_t n = __atomic_load_n(&m->hi, __ATOMIC_SEQ_CST);
+    if (n > m->len)
+        n = m->len;
+    for (i = 0; i < (int)n; i++) {
         if (m->data[i])
             cb(i, m->data[i], private);
     }
@@ -174,21 +172,6 @@ map_delete(struct map *m, int idx)
     } while (nval != oval);
 
     m->data[idx] = NULL;
-
-    if (oval != NULL && oval != (void *)-1) {
-        if (m->count > 0)
-            m->count--;
-        if (idx == m->max_idx) {
-            int new_max = -1;
-            for (int i = idx - 1; i >= 0; i--) {
-                if (m->data[i] != NULL) {
-                    new_max = i;
-                    break;
-                }
-            }
-            m->max_idx = new_max;
-        }
-    }
 
     dbg_printf("deleted %p from location %d", oval, idx);
 

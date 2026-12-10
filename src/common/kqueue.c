@@ -26,6 +26,8 @@
 
 #ifdef DARLING
 #include "../darling/listenregistry.h"
+// the hooks libsystem_kernel calls (kqueue_close(), kqueue_closed_fd(), kqueue_dup(), kqueue_socket_changed())
+#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 #endif
 
 int DEBUG_KQUEUE = 0;
@@ -123,6 +125,7 @@ void kqueue_cleanup(struct kqueue* kq)
     for (next = kq->kq_tofree.lh_first; next != NULL; next = tmp)
     {
         tmp = next->kn_entries2free.le_next;
+        free(next->kn_extra_buffer); /* x86Sim: EVFILT_MACHPORT's receive buffer (NULL once a socket knote freed its own) */
         free(next);
     }
     LIST_INIT(&kq->kq_tofree);
@@ -209,32 +212,23 @@ static void kqueue_close_ref_cb(int kqfd, void* kqptr, void* private) {
 	kqueue_addref(kq);
 };
 
-// this function is too expensive for how often it can be called (which is every time an FD is closed).
-// if possible, this should be optimized or, better yet, we should just completely refactor libkqueue so that
-// some of the things this function needs to do are no longer necessary (like walking through every single kqueue).
-void VISIBLE
-kqueue_closed_fd(int fd)
+// Calls fn(kq, arg) for every kqueue, each under its lock. kq_mtx is held only while the kqueues are collected (with a
+// reference each), since fn may take other locks. (x86Sim: willi/darling-libkqueue#5)
+//
+// FIXME: this is a terrible solution. another (possible better) solution would be to keep a map that maps FDs
+//        to the kqueues they're in. then, each FD would hold a reference on the kqueues they're in and we can
+//        just access those kqueues without additional locks (only the individual kqueue lock).
+static void
+kqueue_foreach(void (*fn)(struct kqueue *, void *), void *arg)
 {
 	if (kqmap == NULL)
 		return;
-
-	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
-	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
-	// we now have to walk through all known kqueues and remove the fd from them.
 
 	struct kqueue_close_context context;
 	context.kqs_to_check = context.kqs_to_check_buffer;
 	context.buffer_size = sizeof(context.kqs_to_check_buffer) / sizeof(*context.kqs_to_check_buffer);
 	context.kq_count = 0;
 	context.dynamic_buffer = false;
-
-	// we first have to copy all current kqueues into a buffer so we can check them with the kq_mtx dropped.
-	// this is necessary because some of the operations we perform should not be performed with the kq_mtx held.
-    // (e.g. acquiring other locks like the individual kqueue locks)
-	//
-	// FIXME: this is a terrible solution. another (possible better) solution would be to keep a map that maps FDs
-	//        to the kqueues they're in. then, each FD would hold a reference on the kqueues they're in and we can
-	//        just access those kqueues without additional locks (only the individual kqueue lock).
 
 	pthread_mutex_lock(&kq_mtx);
 	map_foreach(kqmap, kqueue_close_ref_cb, &context);
@@ -243,14 +237,8 @@ kqueue_closed_fd(int fd)
 	for (size_t i = 0; i < context.kq_count; ++i) {
 		struct kqueue* kq = context.kqs_to_check[i];
 
-		struct filter* filt;
-
 		kqueue_lock(kq);
-		// drop every registration of the fd, including udata-specific ones
-		if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
-			knote_delete_ident(filt, fd);
-		if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
-			knote_delete_ident(filt, fd);
+		fn(kq, arg);
 		kqueue_unlock(kq);
 	}
 
@@ -265,10 +253,105 @@ kqueue_closed_fd(int fd)
 	if (context.dynamic_buffer) {
 		free(context.kqs_to_check);
 	}
+}
+
+static void
+kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
+{
+	struct kevent64_s *ev = arg;
+
+	// we don't care whether these operations succeed or not
+	kevent_copyin_one(kq, &ev[0]);
+	kevent_copyin_one(kq, &ev[1]);
+	kevent_copyin_one(kq, &ev[2]);
+	kevent_copyin_one(kq, &ev[3]);
+
+	// and every other registration of the fd: EV_UDATA_SPECIFIC ones are not found by ident alone (upstream libkqueue)
+	struct filter *filt;
+	if (filter_lookup(&filt, kq, EVFILT_READ) == 0)
+		knote_delete_ident(filt, ev[0].ident);
+	if (filter_lookup(&filt, kq, EVFILT_WRITE) == 0)
+		knote_delete_ident(filt, ev[0].ident);
+	if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
+		knote_delete_ident(filt, ev[0].ident);
+	if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
+		knote_delete_ident(filt, ev[0].ident);
+}
+
+// this function is too expensive for how often it can be called (which is every time an FD is closed).
+// if possible, this should be optimized or, better yet, we should just completely refactor libkqueue so that
+// some of the things this function needs to do are no longer necessary (like walking through every single kqueue).
+void VISIBLE
+kqueue_closed_fd(int fd)
+{
+	if (kqmap == NULL)
+		return;
+
+	// close() succeeded, which leaves errno alone; the deletions below set it for each kqueue the fd isn't in
+	int saved_errno = errno;
+	struct kevent64_s ev[4];
+
+	// x86Sim (Speed 27): EV_ENABLE with the deletes: XNU's close() drops every knote on the fd (knote_fdclose),
+	// also a disabled EV_DISPATCH one whose event was delivered. Without it the defer-delete rule (kevent.c: a
+	// program's EV_DELETE on such a knote is EINPROGRESS) kept the knote, with its duplicate of the closed file, and
+	// the next file given the same number inherited it on EV_ADD: a new TCP socket's EVFILT_READ fired at once with
+	// the previous one's EOF (an mDNSResponder socket the DNS reply had closed), and Network.framework failed the
+	// connection "Network is down" (NSURLSession -1009, mobileassetd's catalog and asset downloads at boot).
+	memset(ev, 0, sizeof(ev));
+	ev[0].ident = fd;
+	ev[0].flags = EV_DELETE | EV_ENABLE | EV_RECEIPT;
+	ev[0].filter = EVFILT_READ;
+	ev[1].ident = fd;
+	ev[1].flags = EV_DELETE | EV_ENABLE | EV_RECEIPT;
+	ev[1].filter = EVFILT_WRITE;
+	ev[2].ident = fd;
+	ev[2].flags = EV_DELETE | EV_ENABLE | EV_RECEIPT;
+	ev[2].filter = EVFILT_SOCK;
+	// x86Sim (fileproviderd vnode): and EVFILT_VNODE. A vnode knote outlived its descriptor, so the next file given
+	// that number found it on EV_ADD (kn_modify: same fflags, nothing to do) and watched the old file.
+	ev[3].ident = fd;
+	ev[3].flags = EV_DELETE | EV_ENABLE | EV_RECEIPT;
+	ev[3].filter = EVFILT_VNODE;
+
+	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
+	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
+	// we now have to walk through all known kqueues and remove the fd from them.
+	kqueue_foreach(kqueue_closed_fd_cb, ev);
 
 #ifdef DARLING
     __darling_kqueue_unregister_listen(fd);
 #endif
+	// x86Sim: and put it back. Every close() in a process with a kqueue ended with errno = ENOENT, so a
+	// caller that sets errno and then closes a file (libsystem_sim_kernel's _sim_load_entitlements_blob and
+	// csops_audittoken answer a short buffer with ERANGE that way) handed its caller ENOENT: lsd registered every
+	// app and extension without entitlements ("Unable to load entitlements ... (-1) No such file or directory").
+	errno = saved_errno;
+}
+
+static void
+kqueue_socket_changed_cb(struct kqueue *kq, void *arg)
+{
+	struct filter *filt;
+	struct knote *kn;
+
+	// every EVFILT_SOCK knote of the socket, the EV_UDATA_SPECIFIC ones too
+	if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
+		knote_foreach_ident(filt, (uintptr_t) *(int *) arg, evfilt_sock_changed);
+}
+
+// Darling's libsystem_kernel calls this after connect() and shutdown() on socket fd, while EVFILT_SOCK knotes exist
+// (for-libkqueue.h): XNU's soevent() wakes the socket's EVFILT_SOCK knotes for those changes, and Linux wakes no one
+// for some of them (a datagram socket connecting, a shutdown of only sending). The knote then looks at the socket
+// again.
+void VISIBLE
+kqueue_socket_changed(int fd)
+{
+	if (kqmap == NULL)
+		return;
+
+	int saved_errno = errno;
+	kqueue_foreach(kqueue_socket_changed_cb, &fd);
+	errno = saved_errno;
 }
 
 // FIXME: this can race with someone closing the old FD right after it's dup'ed but before we're informed.
@@ -341,6 +424,29 @@ void VISIBLE kqueue_atfork(void)
     {
         map_foreach(kqmap, _kqueue_close_atfork_cb, NULL);
     }
+}
+
+// x86Sim (2026-11-13): first thing in a fork's child (Darling's sys_fork, before it closes the parent's guarded
+// descriptors): the child has none of the parent's kqueues (as on Darwin) and the locks are fresh. close() runs
+// kqueue_closed_fd, which takes kq_mtx and the listen registry's lock; another thread of the parent could hold
+// them at the fork (a dispatch thread in kevent), and the child then waited forever (tests/arm64/forkstress.c, a
+// spawn child at boot). No allocation or free here: the parent's malloc locks may be held as well. The kqueues are
+// only forgotten (their memory stays, unused, until the exec); kqueue_atfork() (Darling's libSystem fork path) then
+// finds nothing to tear down.
+static void _kqueue_child_forget_cb(int kqfd, void* kqptr, void* private)
+{
+	(void) kqptr; (void) private;
+	map_delete(kqmap, kqfd);
+}
+
+void VISIBLE kqueue_atfork_child_reset(void)
+{
+	pthread_mutex_init(&kq_mtx, NULL);
+#ifdef DARLING
+	__darling_kqueue_listenregistry_atfork();
+#endif
+	if (kqmap != NULL)
+		map_foreach(kqmap, _kqueue_child_forget_cb, NULL);
 }
 
 void kqueue_addref(struct kqueue *kq)

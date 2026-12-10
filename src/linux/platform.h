@@ -93,7 +93,7 @@ struct linux_machport_state {
 #define KNOTE_PLATFORM_SPECIFIC \
     int kn_epollfd; /* A copy of filter->epfd */      \
     union { \
-        char kn_extra_buffer[64]; /* Extra data buffer used by some filters (EVFILT_MACHPORT) */ \
+        char *kn_extra_buffer; /* EVFILT_MACHPORT: messages received with the event (MACHPORT_RECEIVE_BUFFER_SIZE) */ \
     }; \
     union { \
         int kn_timerfd; \
@@ -102,7 +102,6 @@ struct linux_machport_state {
         int kn_eventfd; \
         int kn_dupfd; \
     } kdata; \
-    int kn_sigeventfd; /* EVFILT_SIGNAL: counts signals taken by a handler */ \
     struct linux_machport_state kn_mp
 
 /*
@@ -111,6 +110,8 @@ struct linux_machport_state {
 #define KQUEUE_PLATFORM_SPECIFIC \
     struct epoll_event kq_plist[MAX_KEVENT]; \
     size_t kq_nplist; \
+    /* counts linux_kevent_copyout() calls: a knote with two epoll entries reports once per call (socket.c) */ \
+    unsigned int kq_copyout_gen; \
     LIST_HEAD(, knote) kq_machports; /* EVFILT_MACHPORT knotes, incl. deleted ones with undelivered events */ \
     int kq_mp_wakefd; /* eventfd in the epoll set; raised when such knotes have events to deliver */ \
     int kq_mp_wake_raised; \
@@ -144,6 +145,8 @@ int     linux_eventfd_descriptor(struct eventfd *);
 
 int     linux_get_descriptor_type(struct knote *);
 int     linux_fd_to_path(char *, size_t, int);
+/* EVFILT_READ's and EVFILT_WRITE's fflags for a socket knote whose epoll events are events (platform.c) */
+uint32_t linux_socket_eof_error(struct knote *, uint32_t events);
 
 /* epoll-related functions */
 

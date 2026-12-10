@@ -14,13 +14,9 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
  */
 
-#include <limits.h>
-
 #include "private.h"
-
-#ifdef DARLING
-#include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
-#endif
+#include <fcntl.h>
+#include <sched.h>
 
 #if HAVE_SYS_SIGNALFD_H
 # include <sys/signalfd.h>
@@ -49,94 +45,114 @@ struct signalfd_siginfo
 };
 #endif
 
-/* Discards the pending signals and returns how many there were. */
+/*
+ * Darling: signals are counted by a tap in libsystem_kernel's signal handler
+ * (__darling_sigexc_add_tap), which sees every signal the process receives
+ * whatever its disposition, as XNU's kqueue does. Each knote gets an eventfd
+ * that the tap adds 1 to per signal: data is the real count. The signalfd path
+ * below (block the signal on the registering thread, read it from a signalfd)
+ * missed every process-directed signal Linux delivered to another thread, and
+ * reported 1 for any number; it stays for SIGCHLD (not routed through the
+ * handler) and when there is no tap.
+ */
+extern int __darling_sigexc_add_tap(void (*tap)(int)) __attribute__((weak_import));
+static int signalfd_add(int epfd, int sigfd, void *ptr);
+
+#define SIGTAP_MAX 128
+static struct {
+    volatile int sig;  /* 0: free */
+    volatile int fd;
+} sigtap[SIGTAP_MAX];
+static volatile int sigtap_inflight;
+static volatile int sigtap_ok = -1;
+
+static void
+sigtap_fire(int sig)
+{
+    __sync_fetch_and_add(&sigtap_inflight, 1);
+    for (int i = 0; i < SIGTAP_MAX; i++) {
+        if (sigtap[i].sig == sig) {
+            int fd = sigtap[i].fd;
+            uint64_t one = 1;
+            if (fd >= 0 && write(fd, &one, sizeof(one)) < 0) {}
+        }
+    }
+    __sync_fetch_and_sub(&sigtap_inflight, 1);
+}
+
 static int
+sigtap_available(void)
+{
+    if (sigtap_ok < 0)
+        sigtap_ok = (__darling_sigexc_add_tap != NULL && __darling_sigexc_add_tap(sigtap_fire) == 0) ? 1 : 0;
+    return sigtap_ok;
+}
+
+static int
+sigtap_slot(int fd)
+{
+    for (int i = 0; i < SIGTAP_MAX; i++)
+        if (sigtap[i].sig != 0 && sigtap[i].fd == fd)
+            return i;
+    return -1;
+}
+
+/* an eventfd in the epoll set, counted by the tap; -1 when not possible */
+static int
+sigtap_create(int epfd, void *ptr, int signum)
+{
+    if (signum == 20 /* SIGCHLD */ || !sigtap_available())
+        return -1;
+    int fd = eventfd(0, 0);
+    if (fd < 0)
+        return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    for (int i = 0; i < SIGTAP_MAX; i++) {
+        if (__sync_bool_compare_and_swap(&sigtap[i].sig, 0, -1)) {  /* claimed, not yet live */
+            sigtap[i].fd = fd;
+            if (signalfd_add(epfd, fd, ptr) < 0) {
+                sigtap[i].fd = -1;
+                sigtap[i].sig = 0;
+                break;
+            }
+            __sync_synchronize();
+            sigtap[i].sig = signum;
+            return fd;
+        }
+    }
+    (void) __close_for_kqueue(fd);
+    return -1;
+}
+
+static void
+sigtap_release(int slot)
+{
+    sigtap[slot].sig = -1;  /* no new writes */
+    __sync_synchronize();
+    while (sigtap_inflight != 0)
+        sched_yield();      /* a tap on another thread may still hold the fd */
+    sigtap[slot].fd = -1;
+    __sync_synchronize();
+    sigtap[slot].sig = 0;
+}
+
+static void
 signalfd_reset(int sigfd)
 {
     struct signalfd_siginfo sig;
     ssize_t n;
-    int count = 0;
 
-    for (;;) {
-        n = read(sigfd, &sig, sizeof(sig));
-        if (n == sizeof(sig)) {
-            count++;
-            continue;
-        }
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 && errno == EWOULDBLOCK)
-            return (count);
+    /* Discard any pending signal */
+    n = read(sigfd, &sig, sizeof(sig));
+    if (n < 0 || n != sizeof(sig)) {
+        if (errno == EWOULDBLOCK)
+            return;
+        //FIXME: eintr?
         dbg_perror("read(2) from signalfd");
         abort();
     }
 }
-
-#ifdef DARLING
-/*
- * A signal filter records every attempt to deliver the signal to the
- * process, whatever its disposition. The signalfd only sees a signal that
- * stays pending because every thread blocks it; one that a thread takes
- * (even to ignore it) is counted on this eventfd instead.
- */
-static int
-sigeventfd_create(int epfd, void *ptr, int signum)
-{
-    struct epoll_event ev;
-    int evfd;
-    int rv;
-
-    evfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (evfd < 0) {
-        dbg_perror("eventfd(2)");
-        return (-1);
-    }
-
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.ptr = ptr;
-    if (epoll_ctl(epfd, EPOLL_CTL_ADD, evfd, &ev) < 0) {
-        dbg_perror("epoll_ctl(2)");
-        (void) __close_for_kqueue(evfd);
-        return (-1);
-    }
-
-    rv = _signal_watch_4libkqueue(signum, evfd);
-    if (rv < 0) {
-        dbg_printf("cannot watch signal %d: %d", signum, rv);
-        (void) epoll_ctl(epfd, EPOLL_CTL_DEL, evfd, NULL);
-        (void) __close_for_kqueue(evfd);
-        return (-1);
-    }
-
-    return (evfd);
-}
-
-static void
-sigeventfd_delete(int epfd, int evfd, int signum)
-{
-    _signal_unwatch_4libkqueue(signum, evfd);
-    if (epfd >= 0)
-        (void) epoll_ctl(epfd, EPOLL_CTL_DEL, evfd, NULL);
-    (void) __close_for_kqueue(evfd);
-}
-
-/* Returns how many signals were counted since the last call. */
-static int
-sigeventfd_reset(int evfd)
-{
-    uint64_t count;
-    ssize_t n;
-
-    do {
-        n = read(evfd, &count, sizeof(count));
-    } while (n < 0 && errno == EINTR);
-
-    if (n != sizeof(count))
-        return (0);
-    return (count > INT_MAX) ? INT_MAX : (int) count;
-}
-#endif
 
 static int
 signalfd_add(int epfd, int sigfd, void *ptr)
@@ -203,22 +219,28 @@ errout:
 int
 evfilt_signal_copyout(struct kevent64_s *dst, struct knote *src, void *x UNUSED)
 {
-    int count;
+    int sigfd;
 
-    count = signalfd_reset(src->kdata.kn_signalfd);
-#ifdef DARLING
-    if (src->kn_sigeventfd >= 0)
-        count += sigeventfd_reset(src->kn_sigeventfd);
-#endif
+    sigfd = src->kdata.kn_signalfd;
 
-    kevent_int_to_64(&src->kev, dst);
-    if (count == 0) {
-        /* Both descriptors were ready and the other one took the count. */
-        dst->filter = EVFILT_DROP;
+    if (sigfd >= 0 && sigtap_slot(sigfd) >= 0) {
+        uint64_t n = 0;
+        if (read(sigfd, &n, sizeof(n)) != sizeof(n) || n == 0) {
+            dst->filter = EVFILT_DROP;  /* consumed by another thread's copyout: no event */
+            return (0);
+        }
+        kevent_int_to_64(&src->kev, dst);
+        dst->data = (int64_t) n;
         return (0);
     }
-    /* The number of times the signal occurred since the last report. */
-    dst->data = count;
+
+    signalfd_reset(sigfd);
+
+    kevent_int_to_64(&src->kev, dst);
+    /* NOTE: dst->data should be the number of times the signal occurred,
+       but that information is not available.
+     */
+    dst->data = 1;  
 
     return (0);
 }
@@ -228,20 +250,12 @@ evfilt_signal_knote_create(struct filter *filt, struct knote *kn)
 {
     int fd;
 
-    kn->kn_sigeventfd = -1;
-    fd = signalfd_create(filter_epfd(filt), kn, kn->kev.ident);
+    fd = sigtap_create(filter_epfd(filt), kn, kn->kev.ident);
+    if (fd < 0)
+        fd = signalfd_create(filter_epfd(filt), kn, kn->kev.ident);
     if (fd > 0) {
         kn->kev.flags |= EV_CLEAR;
         kn->kdata.kn_signalfd = fd;
-#ifdef DARLING
-        kn->kn_sigeventfd = sigeventfd_create(filter_epfd(filt), kn, kn->kev.ident);
-        if (kn->kn_sigeventfd < 0) {
-            (void) epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, fd, NULL);
-            (void) __close_for_kqueue(fd);
-            kn->kdata.kn_signalfd = -1;
-            return (-1);
-        }
-#endif
         return (0);
     } else {
         kn->kdata.kn_signalfd = -1;
@@ -268,18 +282,14 @@ evfilt_signal_knote_delete(struct filter *filt, struct knote *kn)
     if (kn->kdata.kn_signalfd == -1)
         return (0);
 
-#ifdef DARLING
-    /* Stop counting first: after a fork, the epoll set below is gone. */
-    if (kn->kn_sigeventfd >= 0) {
-        sigeventfd_delete(filter_epfd(filt), kn->kn_sigeventfd, kn->kev.ident);
-        kn->kn_sigeventfd = -1;
-    }
-#endif
-
     if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, sigfd, NULL) < 0) {
         dbg_perror("epoll_ctl(2)");
         return (-1);
     }
+
+    int slot = sigtap_slot(sigfd);
+    if (slot >= 0)
+        sigtap_release(slot);
 
     if (__close_for_kqueue(sigfd) < 0) {
         dbg_perror("close(2)");

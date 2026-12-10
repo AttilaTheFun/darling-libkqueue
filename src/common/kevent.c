@@ -27,7 +27,31 @@
 #include <string.h>
 #include <time.h>
 
+#include <sys/stat.h>
+#include <unistd.h>
 #include "private.h"
+
+/* now, in nanoseconds of the monotonic clock */
+static uint64_t
+now_ns(void)
+{
+    struct timespec now;
+
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return ((uint64_t) now.tv_sec * 1000000000ull + now.tv_nsec);
+}
+
+/* when a wait of timeout from now ends: UINT64_MAX if not within the clock's range */
+static uint64_t
+deadline_ns(const struct timespec *timeout)
+{
+    uint64_t now = now_ns();
+    uint64_t sec = timeout->tv_sec, nsec = timeout->tv_nsec;
+
+    if (sec > (UINT64_MAX - now - nsec) / 1000000000ull)
+        return (UINT64_MAX);
+    return (now + sec * 1000000000ull + nsec);
+}
 
 static const char *
 kevent_filter_dump(const struct kevent64_s *kev)
@@ -130,6 +154,31 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
 
     kn = knote_lookup(filt, src);
     dbg_printf("knote_lookup: ident %d == %p", (int)src->ident, kn);
+#ifdef DARLING
+    /*
+     * x86Sim (Speed 27): a knote watches a duplicate of the program's descriptor (kn_dupfd). XNU drops a file's knotes
+     * when the file is closed; if one survived here (a close libkqueue didn't see, or one deferred), the next file
+     * given the same number found it on EV_ADD and inherited the old file: a new TCP socket's EVFILT_READ reported
+     * the closed mDNSResponder socket's EOF, and Network.framework failed the connection "Network is down". An EV_ADD
+     * whose descriptor is no longer the knote's file replaces the knote.
+     */
+    if (kn != NULL && (src->flags & EV_ADD) && (src->filter == EVFILT_READ || src->filter == EVFILT_WRITE
+            || src->filter == EVFILT_SOCK) && kn->kdata.kn_dupfd >= 0) {
+        struct stat a, b;
+        if (fstat((int) src->ident, &a) == 0 && fstat(kn->kdata.kn_dupfd, &b) == 0
+                && (a.st_dev != b.st_dev || a.st_ino != b.st_ino)) {
+            static int told;
+            if (!told++) {
+                char m[160];
+                int n = snprintf(m, sizeof(m), "libkqueue: stale knote replaced (fd %d filter %d flags 0x%x)\n",
+                    (int) src->ident, src->filter, kn->kev.flags);
+                (void) !write(2, m, n);
+            }
+            knote_delete(filt, kn);
+            kn = NULL;
+        }
+    }
+#endif
     if (kn == NULL) {
         if (src->flags & EV_ADD) {
             if ((kn = knote_new()) == NULL) {
@@ -148,9 +197,11 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
             // but at the moment it just confuses clients
             kn->kev.flags &= ~EV_VANISHED;
 
-            if (filt->kn_create(filt, kn) < 0) {
+            // a filter can name the error, as -errno; any other failure is EBADF
+            int created = filt->kn_create(filt, kn);
+            if (created < 0) {
                 knote_release(kn);
-                errno = EBADF;
+                errno = created < -1 ? -created : EBADF;
                 return (-1);
             } 
             knote_insert(filt, kn);
@@ -172,16 +223,17 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
     }
 
     /*
-     * EV_DELETE together with EV_DISPATCH2 on a disabled EV_DISPATCH2
-     * knote (typically one that has just been delivered) defers the
-     * deletion until the knote is enabled again, and reports EINPROGRESS
-     * (see EV_DISPATCH2 in <sys/event.h>). The owner of the udata may only
-     * reclaim it once the deletion has completed.
+     * x86Sim: XNU's defer-delete (kevent_register): EV_DELETE without EV_ENABLE on a
+     * disabled EV_DISPATCH2 knote, i.e. one whose event has been delivered and may not
+     * have been processed yet, fails with EINPROGRESS. libdispatch then keeps the unote
+     * until that event is merged and deletes it with EV_DELETE|EV_ENABLE. Deleting at
+     * once let it free the unote (e.g. a mach reply unote when a peer died) while the
+     * event was still queued for a workqueue thread: "API MISUSE: Resurrection of an
+     * object" in _dispatch_kevent_merge, SIGSEGVs on stale unotes (backboardd).
      */
-    if ((src->flags & EV_DELETE) && !(src->flags & EV_ENABLE) &&
-            (src->flags & EV_DISPATCH2) == EV_DISPATCH2 &&
+    if ((src->flags & (EV_DELETE | EV_ENABLE)) == EV_DELETE &&
             (kn->kev.flags & EV_DISPATCH2) == EV_DISPATCH2 &&
-            (kn->kev.flags & EV_DISABLE)) {
+            ((kn->kev.flags & EV_DISABLE) || (kn->kn_flags & KNFL_DEFER_DELETE))) {
         kn->kn_flags |= KNFL_DEFER_DELETE;
         errno = EINPROGRESS;
         return (-1);
@@ -190,40 +242,28 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
     if ((src->flags & EV_DELETE) || ((kn->kn_flags & KNFL_DEFER_DELETE) && (src->flags & EV_ENABLE))) {
         rv = knote_delete(filt, kn);
         dbg_printf("knote_delete returned %d", rv);
-        return (rv);
-    }
-
-    int was_disabled = kn->kev.flags & EV_DISABLE;
-
-    /* EV_ADD updates an existing registration, including when the caller
-     * also enables or disables it. In particular, libdispatch rearms timers
-     * with EV_ADD | EV_ENABLE; enabling the old registration alone leaves
-     * its previous deadline and user data in place. */
-    if (src->flags & EV_ADD) {
+    } else if ((src->flags & (EV_ADD | EV_DISABLE)) == EV_ADD && src->filter == EVFILT_TIMER) {
+        /*
+         * x86Sim: EV_ADD on an existing timer re-arms it with the new deadline, as XNU's
+         * filt_timertouch does, also when EV_ENABLE comes with it. libdispatch keeps one timer
+         * knote per clock/QoS bucket and moves its deadline with EV_ADD|EV_ENABLE|EV_ONESHOT;
+         * the EV_ENABLE branch below re-armed it with the old deadline, so a 0.2 s
+         * dispatch_after armed while a 25 s one was pending fired after 25 s (Swift
+         * continuations, Task.sleep, CFRunLoop timers all wait on these).
+         */
         kn->kev.udata = src->udata;
         rv = filt->kn_modify(filt, kn, src);
-        dbg_printf("kn_modify returned %d", rv);
-        if (rv < 0)
-            return (rv);
-        /* Filter updates may copy flags. Preserve the actual registration
-         * state until the transition below has reached the backend. */
-        if (was_disabled)
-            kn->kev.flags |= EV_DISABLE;
-        else
-            kn->kev.flags &= ~EV_DISABLE;
-    }
-
-    if (src->flags & EV_DISABLE) {
-        kn->kev.flags |= EV_DISABLE;
-        if (!was_disabled)
-            rv = filt->kn_disable(filt, kn);
-        dbg_printf("kn_disable returned %d", rv);
-    } else if (src->flags & (EV_ENABLE | EV_ADD)) {
         kn->kev.flags &= ~EV_DISABLE;
-        if (was_disabled)
-            rv = filt->kn_enable(filt, kn);
+        dbg_printf("kn_modify (timer re-arm) returned %d", rv);
+    } else if (src->flags & EV_DISABLE) {
+        kn->kev.flags |= EV_DISABLE;
+        rv = filt->kn_disable(filt, kn);
+        dbg_printf("kn_disable returned %d", rv);
+    } else if (src->flags & EV_ENABLE) {
+        kn->kev.flags &= ~EV_DISABLE;
+        rv = filt->kn_enable(filt, kn);
         dbg_printf("kn_enable returned %d", rv);
-    } else if (!(src->flags & EV_ADD) && (src->flags == 0 || src->flags & EV_RECEIPT)) {
+    } else if (src->flags & EV_ADD || src->flags == 0 || src->flags & EV_RECEIPT) {
         kn->kev.udata = src->udata;
         rv = filt->kn_modify(filt, kn, src);
         dbg_printf("kn_modify returned %d", rv);
@@ -261,7 +301,14 @@ err_path:
         if (nevents > 0) {
             memcpy(eventlist, src, sizeof(*src));
             eventlist->data = status;
+#ifdef DARLING
+            /* x86Sim (fileproviderd vnode): XNU's kevent_register keeps the change's flags and adds EV_ERROR.
+               With EV_ERROR alone libdispatch could not tell an EV_ADD/EV_DELETE error from one on a live knote
+               ("kevent vnode monitor") and skipped its EV_DELETE special cases. */
+            eventlist->flags = src->flags | EV_ERROR;
+#else
             eventlist->flags = EV_ERROR;
+#endif
             nevents--;
             eventlist++;
             nret++;
@@ -432,18 +479,11 @@ kevent64_impl(int kqfd, const struct kevent64_s *changelist, int nchanges,
         nevents = MAX_KEVENT;
     if ((flags & KEVENT_FLAG_ERROR_EVENTS) == 0 && nevents > 0) {
         const struct timespec* ts = (flags & KEVENT_FLAG_IMMEDIATE) ? (&timeout_zero) : timeout;
-        struct timespec deadline, remaining;
+        struct timespec left;
+        uint64_t deadline = 0;
 
-        /* a wakeup whose events are all dropped must not end a timed wait early */
-        if (ts != NULL && (ts->tv_sec != 0 || ts->tv_nsec != 0)) {
-            clock_gettime(CLOCK_MONOTONIC, &deadline);
-            deadline.tv_sec += ts->tv_sec;
-            deadline.tv_nsec += ts->tv_nsec;
-            if (deadline.tv_nsec >= 1000000000) {
-                deadline.tv_sec++;
-                deadline.tv_nsec -= 1000000000;
-            }
-        }
+        if (ts != NULL && (ts->tv_sec > 0 || ts->tv_nsec > 0))
+            deadline = deadline_ns(ts);
 again:
         /*
          * The events returned by kevent_wait() point at knotes. Another
@@ -474,21 +514,18 @@ again:
         kqueue_unlock(kq);
 
         if (rv == 0) {
-            /* Timeout reached */
-            /* Avoid returning 0 when waiting indefinitely in case of spurious wakeups */
+            /*
+             * Timeout reached, or every event was dropped (a filter found nothing to report): XNU's kevent()
+             * returns 0 only when the timeout expires, so wait for what's left of it
+             */
             if (ts == NULL)
                 goto again;
-            if (ts->tv_sec != 0 || ts->tv_nsec != 0) {
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                remaining.tv_sec = deadline.tv_sec - now.tv_sec;
-                remaining.tv_nsec = deadline.tv_nsec - now.tv_nsec;
-                if (remaining.tv_nsec < 0) {
-                    remaining.tv_sec--;
-                    remaining.tv_nsec += 1000000000;
-                }
-                if (remaining.tv_sec > 0 || (remaining.tv_sec == 0 && remaining.tv_nsec > 0)) {
-                    ts = &remaining;
+            if (deadline != 0 && ret == 0) {
+                uint64_t now = now_ns();
+                if (now < deadline) {
+                    left.tv_sec = (deadline - now) / 1000000000ull;
+                    left.tv_nsec = (deadline - now) % 1000000000ull;
+                    ts = &left;
                     goto again;
                 }
             }

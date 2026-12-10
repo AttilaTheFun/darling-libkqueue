@@ -36,6 +36,14 @@
 #include "private.h"
 
 /*
+ * Messages are received together with the event (MACH_RCV_MSG in fflags) into this
+ * per-knote buffer, like XNU receives into a workqueue thread's stack. It used to be
+ * 64 bytes, so anything bigger came back as MACH_RCV_TOO_LARGE and had to be received
+ * again by the caller (x86Sim). kn_extra_buffer points to it; it is freed with the knote.
+ */
+#define MACHPORT_RECEIVE_BUFFER_SIZE (16 * 1024)
+
+/*
  * EVFILT_MACHPORT knotes are backed by a kqueue channel (kqchan) to darlingserver,
  * which owns the port. The server tells us about events on the channel's socket.
  *
@@ -289,8 +297,8 @@ mp_send_arm(struct knote *kn)
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
     call.shared_state = (uint64_t) (uintptr_t) &kn->kn_mp.armed;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = (uint64_t) (uintptr_t) kn->kn_extra_buffer;
+    call.default_buffer_size = MACHPORT_RECEIVE_BUFFER_SIZE;
 
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("machport: sending arm failed: %d (%s)", errno, strerror(errno));
@@ -360,8 +368,8 @@ mp_read(struct kevent64_s *dst, struct knote *kn)
     call.header.number = dserver_kqchan_msgnum_mach_port_read;
     call.header.pid = getpid();
     call.header.tid = THREAD_ID;
-    call.default_buffer = (uint64_t) (uintptr_t) &kn->kn_extra_buffer[0];
-    call.default_buffer_size = sizeof(kn->kn_extra_buffer);
+    call.default_buffer = (uint64_t) (uintptr_t) kn->kn_extra_buffer;
+    call.default_buffer_size = MACHPORT_RECEIVE_BUFFER_SIZE;
     if (send(kn->kdata.kn_dupfd, &call, sizeof(call), 0) < 0) {
         dbg_printf("evfilt_machport_copyout() sending request failed: %d (%s)", errno, strerror(errno));
         return (-1);
@@ -494,6 +502,13 @@ evfilt_machport_knote_create(struct filter *filt, struct knote *kn)
 
     memset(&kn->kn_mp, 0, sizeof(kn->kn_mp));
     kn->kn_mp.pending_tail = &kn->kn_mp.pending;
+
+    /* x86Sim: the knote's receive buffer is allocated (freed with the knote: an event's message may still be read from it) */
+    if (kn->kn_extra_buffer == NULL) {
+        kn->kn_extra_buffer = malloc(MACHPORT_RECEIVE_BUFFER_SIZE);
+        if (kn->kn_extra_buffer == NULL)
+            return (-1);
+    }
 
 	int status = _dserver_rpc_kqchan_mach_port_open_4libkqueue(port, (void*)kn->kev.ext[0], kn->kev.ext[1], kn->kev.fflags, &kn->kdata.kn_dupfd);
 	if (status < 0) {
