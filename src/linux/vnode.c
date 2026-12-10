@@ -187,13 +187,28 @@ vn_mask(struct knote *kn)
 
 /* the watch on the knote's open file (Linux's /proc/self/fd magic link: Darling's inotify_add_watch() would expand
    a path into the prefix); returns wd or -errno */
+/*
+ * The two inotify calls made directly (not through Darling's, which would expand the path). Linux's numbers for them
+ * differ by architecture (these were x86-64's alone), and __linux_syscall() is called as the function it is defined
+ * as: its declaration is variadic, and on Darwin's arm64 ABI variadic arguments go on the stack, where the function
+ * does not look. Either way no file was ever watched on arm64 (EINVAL from every EVFILT_VNODE registration).
+ */
+#if defined(__aarch64__)
+#define VN_NR_inotify_add_watch 27
+#define VN_NR_inotify_rm_watch 28
+#else
+#define VN_NR_inotify_add_watch 254
+#define VN_NR_inotify_rm_watch 255
+#endif
+#define vn_syscall(nr, a, b, c) (((long (*)(int, long, long, long, long, long, long)) __linux_syscall)((nr), (long) (a), (long) (b), (long) (c), 0, 0, 0))
+
 static long
 vn_add_watch(struct evfilt_data *d, struct knote *kn)
 {
     char fdpath[64];
 
     snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", (int) kn->kev.ident);
-    return (__linux_syscall(254 /* __NR_inotify_add_watch, x86-64 */, d->ifd, (long) fdpath,
+    return (vn_syscall(VN_NR_inotify_add_watch, d->ifd, (long) fdpath,
             (long) (vn_mask(kn) | IN_MASK_ADD)));
 }
 
@@ -411,7 +426,7 @@ evfilt_vnode_knote_delete(struct filter *filt, struct knote *kn)
         if (d->w[i].wd == wd)
             shared = 1;
     if (wd >= 0 && !shared)
-        (void) __linux_syscall(255 /* __NR_inotify_rm_watch, x86-64 */, d->ifd, wd);
+        (void) vn_syscall(VN_NR_inotify_rm_watch, d->ifd, wd, 0);
     return (0);
 }
 
@@ -544,7 +559,7 @@ add_watch(struct filter *filt, struct knote *kn)
         char fdpath[64];
         long r;
         snprintf(fdpath, sizeof(fdpath), "/proc/self/fd/%d", (int) kn->kev.ident);
-        r = __linux_syscall(254 /* __NR_inotify_add_watch, x86-64 */, ifd, (long) fdpath, mask);
+        r = vn_syscall(VN_NR_inotify_add_watch, ifd, (long) fdpath, mask);
         if (r < 0) {
             errno = (r == -2) ? ENOENT : (r == -13) ? EACCES : (r == -28) ? ENOSPC : EINVAL;
             kn->kev.data = -1;
