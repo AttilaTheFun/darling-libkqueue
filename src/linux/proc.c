@@ -72,7 +72,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	}
 	if (rv <= 0) {
 		dbg_printf("evfilt_proc_copyout() reading notification failed: %d (%s)", errno, strerror(errno));
-		dst->flags |= EV_EOF | EV_ONESHOT;
+		dst->flags |= EV_EOF | EV_ONESHOT | EV_CLEAR; // (XNU's process knotes are EV_CLEAR: a Mac says 0x8031)
 		dst->fflags = NOTE_EXIT;
 		dst->data = 0;
 		return 0;
@@ -80,7 +80,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 
 	if (notification.header.number != dserver_kqchan_msgnum_notification) {
 		dbg_puts("evfilt_proc_copyout() read invalid notification");
-		dst->flags |= EV_EOF | EV_ONESHOT;
+		dst->flags |= EV_EOF | EV_ONESHOT | EV_CLEAR; // (XNU's process knotes are EV_CLEAR: a Mac says 0x8031)
 		dst->fflags = NOTE_EXIT;
 		dst->data = 0;
 		return 0;
@@ -93,7 +93,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	rv = send(src->kdata.kn_dupfd, &call, sizeof(call), 0);
 	if (rv < 0) {
 		dbg_printf("evfilt_proc_copyout() sending request failed: %d (%s)", errno, strerror(errno));
-		dst->flags |= EV_EOF | EV_ONESHOT;
+		dst->flags |= EV_EOF | EV_ONESHOT | EV_CLEAR; // (XNU's process knotes are EV_CLEAR: a Mac says 0x8031)
 		dst->fflags = NOTE_EXIT;
 		dst->data = 0;
 		return 0;
@@ -102,7 +102,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	rv = recvmsg(src->kdata.kn_dupfd, &reply_msg, 0);
 	if (rv <= 0) {
 		dbg_printf("evfilt_proc_copyout() reading reply failed: %d (%s)", errno, strerror(errno));
-		dst->flags |= EV_EOF | EV_ONESHOT;
+		dst->flags |= EV_EOF | EV_ONESHOT | EV_CLEAR; // (XNU's process knotes are EV_CLEAR: a Mac says 0x8031)
 		dst->fflags = NOTE_EXIT;
 		dst->data = 0;
 		return 0;
@@ -182,7 +182,7 @@ evfilt_proc_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
 	else if (dst->fflags & NOTE_EXIT)
 	{
 		// Have this knote removed
-		dst->flags |= EV_EOF | EV_ONESHOT;
+		dst->flags |= EV_EOF | EV_ONESHOT | EV_CLEAR; // (XNU's process knotes are EV_CLEAR: a Mac says 0x8031)
 		
 		// NOTE_EXIT is always announced so that we can
 		// remove the knote. Avoid passing the event to

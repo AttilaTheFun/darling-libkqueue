@@ -130,14 +130,30 @@ evfilt_read_copyout(struct kevent64_s *dst, struct knote *src, void *ptr)
             /* EV_DISPATCH/EV_ONESHOT (EPOLLONESHOT): epoll disarmed the descriptor for this event, which the program
              * never sees, so it never re-enables it: arm it again, edge-triggered, so the hang-up doesn't fire again
              * but the connection's readiness does (the program's EV_ENABLE restores the knote's own events) */
-            if (src->data.events & EPOLLONESHOT) {
+            /* (once: arming reports the hang-up again, and a socket that stays unconnected would be armed for ever.
+             * Not one-shot, so the next report needs no arming, and edge-triggered, so there is none until the
+             * socket changes) */
+            if (!(src->kn_flags & KNFL_HANGUP_PARKED)) {
                 struct epoll_event rearm;
                 memset(&rearm, 0, sizeof(rearm));
-                rearm.events = src->data.events | EPOLLET;
+                rearm.events = (src->data.events & ~EPOLLONESHOT) | EPOLLET;
                 rearm.data.ptr = src;
                 (void) epoll_ctl(src->kn_epollfd, EPOLL_CTL_MOD, src->kdata.kn_dupfd, &rearm);
+                src->kn_flags |= KNFL_HANGUP_PARKED;
             }
             return (0);
+        }
+    }
+    if (src->kn_flags & KNFL_HANGUP_PARKED) {
+        /* a real event: the knote's own arming again (one with EV_DISPATCH or EV_ONESHOT is disabled or deleted
+         * after this delivery, and armed with its own events when enabled) */
+        src->kn_flags &= ~KNFL_HANGUP_PARKED;
+        if (!(src->data.events & EPOLLONESHOT)) {
+            struct epoll_event own;
+            memset(&own, 0, sizeof(own));
+            own.events = src->data.events;
+            own.data.ptr = src;
+            (void) epoll_ctl(src->kn_epollfd, EPOLL_CTL_MOD, src->kdata.kn_dupfd, &own);
         }
     }
 #endif
@@ -243,6 +259,8 @@ evfilt_read_knote_modify(struct filter *filt, struct knote *kn,
 {
     struct epoll_event ev;
 
+    kn->kn_flags &= ~KNFL_HANGUP_PARKED; /* armed with its own events below */
+
     /* Convert the kevent into an epoll_event */
 #if defined(HAVE_EPOLLRDHUP)
     kn->data.events = EPOLLIN | EPOLLRDHUP;
@@ -303,6 +321,8 @@ int
 evfilt_read_knote_enable(struct filter *filt, struct knote *kn)
 {
     struct epoll_event ev;
+
+    kn->kn_flags &= ~KNFL_HANGUP_PARKED; /* armed with its own events below */
 
     memset(&ev, 0, sizeof(ev));
     ev.events = kn->data.events;
