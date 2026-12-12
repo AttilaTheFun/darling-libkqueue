@@ -77,6 +77,7 @@ struct eventfd {
 #define KNFL_DEFER_DELETE    (0x04)  /* Defer deletion until re-enabled */
 #define KNFL_KNOTE_DELETED   (0x10)  /* The knote object is no longer valid */
 #define KNFL_HANGUP_PARKED   (0x20)  /* A never-connected socket's hang-up was dropped: armed edge-triggered */
+#define KNFL_EXCEPT_SOCKET   (0x40)  /* EVFILT_EXCEPT on a socket (watched through epoll); on anything else it never fires */
 
 /*
  * XNU's private socket filter (bsd/sys/event.h, PRIVATE), which the SDK's headers leave out

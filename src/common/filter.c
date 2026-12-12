@@ -34,6 +34,7 @@ extern const struct filter evfilt_machport;
 extern const struct filter evfilt_fs;
 extern const struct filter evfilt_memorystatus;
 extern const struct filter evfilt_sock;
+extern const struct filter evfilt_except;
 
 static int
 filter_register(struct kqueue *kq, short filter, const struct filter *src)
@@ -110,6 +111,7 @@ filter_register_all(struct kqueue *kq)
     rv += filter_register(kq, EVFILT_FS, &evfilt_fs);
     rv += filter_register(kq, EVFILT_MEMORYSTATUS, &evfilt_memorystatus);
     rv += filter_register(kq, EVFILT_SOCK, &evfilt_sock);
+    rv += filter_register(kq, EVFILT_EXCEPT, &evfilt_except);
     kq->kq_nfds++;
     if (rv != 0) {
         filter_unregister_all(kq);
