@@ -265,6 +265,7 @@ kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
 	kevent_copyin_one(kq, &ev[1]);
 	kevent_copyin_one(kq, &ev[2]);
 	kevent_copyin_one(kq, &ev[3]);
+	kevent_copyin_one(kq, &ev[4]);
 
 	// and every other registration of the fd: EV_UDATA_SPECIFIC ones are not found by ident alone (upstream libkqueue)
 	struct filter *filt;
@@ -275,6 +276,8 @@ kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
 	if (filter_lookup(&filt, kq, EVFILT_SOCK) == 0)
 		knote_delete_ident(filt, ev[0].ident);
 	if (filter_lookup(&filt, kq, EVFILT_VNODE) == 0)
+		knote_delete_ident(filt, ev[0].ident);
+	if (filter_lookup(&filt, kq, EVFILT_EXCEPT) == 0)
 		knote_delete_ident(filt, ev[0].ident);
 }
 
@@ -289,7 +292,7 @@ kqueue_closed_fd(int fd)
 
 	// close() succeeded, which leaves errno alone; the deletions below set it for each kqueue the fd isn't in
 	int saved_errno = errno;
-	struct kevent64_s ev[4];
+	struct kevent64_s ev[5];
 
 	// x86Sim (Speed 27): EV_ENABLE with the deletes: XNU's close() drops every knote on the fd (knote_fdclose),
 	// also a disabled EV_DISPATCH one whose event was delivered. Without it the defer-delete rule (kevent.c: a
@@ -312,6 +315,12 @@ kqueue_closed_fd(int fd)
 	ev[3].ident = fd;
 	ev[3].flags = EV_DELETE | EV_ENABLE | EV_RECEIPT;
 	ev[3].filter = EVFILT_VNODE;
+	// juicebox: and EVFILT_EXCEPT (its sockets' end of stream and out-of-band data). An EXCEPT knote kept its duplicate
+	// of the closed socket, which stayed open: the peer never saw the end, and the next file given that number found
+	// the old knote on EV_ADD and watched the old socket.
+	ev[4].ident = fd;
+	ev[4].flags = EV_DELETE | EV_ENABLE | EV_RECEIPT;
+	ev[4].filter = EVFILT_EXCEPT;
 
 	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
 	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
