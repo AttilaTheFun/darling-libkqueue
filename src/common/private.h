@@ -53,6 +53,11 @@ struct evfilt_data;
 #ifdef DARLING
 typedef int timer_t;
 int __close_for_kqueue(int fd);
+/* the timer filter's own timerfds (juicebox#179: DARLING_FDCHECK says a timerfd closed or taken out of its epoll set
+ * anywhere else) */
+int __close_for_kqueue_timer(int fd);
+struct epoll_event;
+int __epoll_ctl_for_kqueue_timer(int epfd, int op, int fd, struct epoll_event *event);
 #endif
 
 #include "debug.h"

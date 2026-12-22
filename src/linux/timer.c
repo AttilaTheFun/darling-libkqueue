@@ -277,11 +277,11 @@ static int timer_arm(struct filter *filt, struct knote *kn)
 		ev.data.ptr = kn;
 		if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, tfd, &ev) < 0) {
 			dbg_printf("epoll_ctl(2): %d", errno);
-			__close_for_kqueue(tfd);
+			__close_for_kqueue_timer(tfd);
 			return (-1);
 		}
-		epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, kn->data.pfd, NULL);
-		__close_for_kqueue(kn->data.pfd);
+		__epoll_ctl_for_kqueue_timer(filter_epfd(filt), EPOLL_CTL_DEL, kn->data.pfd, NULL);
+		__close_for_kqueue_timer(kn->data.pfd);
 		kn->data.pfd = tfd;
 		kn->kn_flags = (kn->kn_flags & ~KNFL_TIMER_CLOCKS) | clock_flags;
 	}
@@ -343,7 +343,7 @@ evfilt_timer_knote_create(struct filter *filt, struct knote *kn)
     kn->kn_flags = (kn->kn_flags & ~KNFL_TIMER_CLOCKS) | clock_flags;
 
     if (timer_settime_for(tfd, kn) < 0) {
-        __close_for_kqueue(tfd);
+        __close_for_kqueue_timer(tfd);
         return (-1);
     }
 
@@ -352,7 +352,7 @@ evfilt_timer_knote_create(struct filter *filt, struct knote *kn)
     ev.data.ptr = kn;
     if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_ADD, tfd, &ev) < 0) {
         dbg_printf("epoll_ctl(2): %d", errno);
-        __close_for_kqueue(tfd);
+        __close_for_kqueue_timer(tfd);
         return (-1);
     }
 
@@ -389,11 +389,11 @@ evfilt_timer_knote_delete(struct filter *filt, struct knote *kn)
     if (kn->data.pfd == -1)
         return (0);
 
-    if (epoll_ctl(filter_epfd(filt), EPOLL_CTL_DEL, kn->data.pfd, NULL) < 0) {
+    if (__epoll_ctl_for_kqueue_timer(filter_epfd(filt), EPOLL_CTL_DEL, kn->data.pfd, NULL) < 0) {
         dbg_printf("epoll_ctl(2): %s", strerror(errno));
         rv = -1;
     }
-    if (__close_for_kqueue(kn->data.pfd) < 0) {
+    if (__close_for_kqueue_timer(kn->data.pfd) < 0) {
         dbg_printf("close(2): %s", strerror(errno));
         rv = -1;
     }
