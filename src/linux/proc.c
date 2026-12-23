@@ -218,7 +218,8 @@ evfilt_proc_knote_create(struct filter *filt, struct knote *kn)
 		int ret = _dserver_rpc_kqchan_proc_open_4libkqueue(kn->kev.ident, kn->kev.fflags, &kn->kdata.kn_dupfd);
 		if (ret < 0) {
 			dbg_printf("evproc_create() failed: %d (%s)\n", ret, strerror(-ret));
-			return -1;
+			// (XNU's error for a process that has ended: libdispatch makes the exit event of it itself; any other is a failure)
+			return ret == -ESRCH ? -ESRCH : -1;
 		}
 
 		fcntl(kn->kdata.kn_dupfd, F_SETFD, FD_CLOEXEC);
@@ -252,7 +253,11 @@ evfilt_proc_knote_modify(struct filter *filt, struct knote *kn,
 		return -1;
 	}
 
-	rv = recv(kn->kdata.kn_dupfd, &reply, sizeof(reply), 0);
+	// (a notification sent before our request was read comes first: skipped, for the server sends it anew after its reply)
+	do {
+		rv = recv(kn->kdata.kn_dupfd, &reply, sizeof(reply), 0);
+	} while ((rv < 0 && errno == EINTR)
+		|| (rv >= (int) sizeof(uint32_t) && reply.header.number == dserver_kqchan_msgnum_notification));
 	if (rv < 0) {
 		dbg_printf("evfilt_proc_knote_modify recv failed: %d (%s)", errno, strerror(errno));
 		return -1;
