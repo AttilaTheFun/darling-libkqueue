@@ -84,6 +84,8 @@ struct linux_machport_state {
     unsigned int flags;
     struct linux_machport_event *pending; /* events received but not delivered yet */
     struct linux_machport_event **pending_tail;
+    uint64_t order;     /* of the event last copied out: see linux_kevent_copyout() */
+    unsigned int copyout; /* the kq_copyout_gen it was copied out in */
     LIST_ENTRY(knote) entries;  /* in kq_machports */
 };
 
@@ -133,6 +135,8 @@ int     linux_machport_wait_exit(struct kqueue *, int, int);
 int     linux_machport_deliverable(struct knote *);
 void    linux_machport_delivered(struct knote *);
 void    linux_machport_after_copyout(struct kqueue *);
+int     linux_machport_read_late(struct knote *);
+int     linux_machport_ready(struct kqueue *, struct epoll_event *, int);
 int     linux_machport_is_wake_event(struct kqueue *, struct epoll_event *);
 
 int     linux_eventfd_init(struct eventfd *);

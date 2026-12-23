@@ -229,18 +229,53 @@ restart:
     return (nret);
 }
 
+/*
+ * XNU returns events in the order their knotes became active. epoll doesn't: a level-triggered descriptor that
+ * was read keeps its place in epoll's ready list until the next epoll_wait() finds it empty, so a new message on it
+ * overtakes earlier ones on other ports. The server numbers its knotes' events: here the EVFILT_MACHPORT events
+ * among `events` are put in that order, in the places EVFILT_MACHPORT events have, by insertion (they mostly are
+ * in order already). `orders` holds the number of each event, 0 for those of other filters.
+ */
+static void
+sort_machport_events(struct kevent64_s *events, uint64_t *orders, int count)
+{
+    int i, j, k;
+
+    for (i = 1; i < count; i++) {
+        struct kevent64_s event = events[i];
+        uint64_t order = orders[i];
+
+        if (order == 0)
+            continue;
+        for (j = i, k = i - 1; k >= 0; k--) {
+            if (orders[k] == 0)
+                continue;
+            if (orders[k] <= order)
+                break;
+            events[j] = events[k];
+            orders[j] = orders[k];
+            j = k;
+        }
+        events[j] = event;
+        orders[j] = order;
+    }
+}
+
 int
 linux_kevent_copyout(struct kqueue *kq, int nready,
-        struct kevent64_s *eventlist, int nevents UNUSED)
+        struct kevent64_s *eventlist, int nevents)
 {
     struct epoll_event *ev;
     struct filter *filt;
     struct knote *kn;
-    int i, nret, rv;
+    int i, nret, rv, late = 0, again = 0;
     struct kevent64_s* event;
+    struct kevent64_s* const events = eventlist;
+    uint64_t orders[MAX_KEVENT];
 
     kq->kq_copyout_gen++;
     nret = nready;
+look_again:
     for (i = 0; i < nready; i++) {
         ev = &epevt_get()[i];
         kn = (struct knote *) ev->data.ptr;
@@ -268,6 +303,13 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
             dbg_puts("knote_copyout failed");
             /* XXX-FIXME: hard to handle this without losing events */
             abort();
+        }
+
+        orders[eventlist - events] = 0;
+        if (kn->kev.filter == EVFILT_MACHPORT && event->filter != EVFILT_DROP) {
+            orders[eventlist - events] = kn->kn_mp.order;
+            kn->kn_mp.copyout = kq->kq_copyout_gen;
+            late |= linux_machport_read_late(kn);
         }
 
         /* If an empty kevent structure is returned, the event is discarded. */
@@ -309,7 +351,19 @@ linux_kevent_copyout(struct kqueue *kq, int nready,
         }
     }
 
+    /*
+     * A message returned now may have come after the wait: other ports may have got messages before it since, which
+     * the next call would return after it. So look at the other ports, once.
+     */
+    if (late && !again) {
+        again = 1;
+        nready = linux_machport_ready(kq, epevt_get(), nevents - (int) (eventlist - events));
+        nret += nready;
+        goto look_again;
+    }
+
     linux_machport_after_copyout(kq);
+    sort_machport_events(events, orders, (int) (eventlist - events));
 
     return (nret);
 }

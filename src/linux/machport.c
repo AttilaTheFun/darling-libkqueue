@@ -16,6 +16,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <pthread.h>
 #include <signal.h>
@@ -73,6 +74,7 @@
 #define MP_MORE             0x02  /* the port had more messages after the last event; read the next one */
 #define MP_PENDING_READ     0x04  /* the server sent an unprocessed notification */
 #define MP_LISTED           0x08  /* the knote is in kq_machports */
+#define MP_LATE             0x10  /* the pending read is for MP_MORE: it may find a message that comes after the wait */
 
 struct linux_machport_event {
     struct linux_machport_event *next;
@@ -80,6 +82,7 @@ struct linux_machport_event {
     uint32_t fflags;
     int64_t data;
     uint64_t ext[2];
+    uint64_t order; /* when the knote became active, among the server's knotes */
     int consumed; /* the event took a message off the port */
 };
 
@@ -120,7 +123,7 @@ mp_event_consumed(const struct knote *kn, uint32_t fflags)
 }
 
 static void
-mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[2])
+mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, const uint64_t ext[2], uint64_t order)
 {
     struct linux_machport_event *ev = malloc(sizeof(*ev));
 
@@ -135,6 +138,7 @@ mp_push_event(struct knote *kn, uint16_t flags, uint32_t fflags, int64_t data, c
     ev->data = data;
     ev->ext[0] = ext[0];
     ev->ext[1] = ext[1];
+    ev->order = order;
     ev->consumed = mp_event_consumed(kn, fflags);
 
     *kn->kn_mp.pending_tail = ev;
@@ -217,7 +221,7 @@ mp_handle_server_message(struct knote *kn, const union mp_message *msg, ssize_t 
                     break;
                 case dserver_kqchan_mach_port_event_processed: {
                     uint64_t ext[2] = { msg->event.kev.ext[0], msg->event.kev.ext[1] };
-                    mp_push_event(kn, msg->event.kev.flags, msg->event.kev.fflags, msg->event.kev.data, ext);
+                    mp_push_event(kn, msg->event.kev.flags, msg->event.kev.fflags, msg->event.kev.data, ext, msg->event.order);
                     if (msg->event.flags & DSERVER_KQCHAN_MACH_PORT_MORE)
                         kn->kn_mp.flags |= MP_MORE;
                 } break;
@@ -343,7 +347,7 @@ mp_arm(struct knote *kn)
     mp_check_wanted(kn);
 
     if (kn->kn_mp.flags & MP_MORE)
-        kn->kn_mp.flags = (kn->kn_mp.flags & ~MP_MORE) | MP_PENDING_READ;
+        kn->kn_mp.flags = (kn->kn_mp.flags & ~MP_MORE) | MP_PENDING_READ | MP_LATE;
 }
 
 static void
@@ -398,6 +402,7 @@ mp_read(struct kevent64_s *dst, struct knote *kn)
     {
         uint64_t ext[2] = { reply.kev.ext[0], reply.kev.ext[1] };
         mp_apply(dst, reply.kev.flags, reply.kev.fflags, reply.kev.data, ext);
+        kn->kn_mp.order = reply.order;
     }
 
     // TODO: we need to properly support kevent_qos with regards to the data_out argument;
@@ -436,7 +441,9 @@ evfilt_machport_copyout(struct kevent64_s *dst, struct knote *kn, void *ptr)
     }
 
     if ((pending = mp_pop_event(kn)) != NULL) {
+        kn->kn_mp.flags &= ~MP_LATE;
         mp_apply(dst, pending->flags, pending->fflags, pending->data, pending->ext);
+        kn->kn_mp.order = pending->order;
         free(pending);
         return (0);
     }
@@ -798,6 +805,52 @@ linux_machport_wait_exit(struct kqueue *kq, int nready, int nevents)
     }
 
     return (nready);
+}
+
+/* Whether the event just copied out was read for MP_MORE. */
+int
+linux_machport_read_late(struct knote *kn)
+{
+    int late = (kn->kn_mp.flags & MP_LATE) != 0;
+
+    kn->kn_mp.flags &= ~MP_LATE;
+    return (late);
+}
+
+/* The enabled knotes the server sent something for and that the current copyout has not returned, into `events`. */
+int
+linux_machport_ready(struct kqueue *kq, struct epoll_event *events, int most)
+{
+    struct pollfd fds[MAX_KEVENT];
+    struct knote *kn;
+    int count = 0, ready = 0, i;
+
+    LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
+        if (count == MAX_KEVENT)
+            break;
+        if (!mp_enabled(kn) || kn->kn_mp.copyout == kq->kq_copyout_gen)
+            continue;
+        fds[count].fd = kn->kdata.kn_dupfd;
+        fds[count].events = POLLIN;
+        fds[count++].revents = 0;
+    }
+    if (count == 0 || poll(fds, count, 0) <= 0)
+        return (0);
+
+    /* the same knotes in the same order: the caller holds the kqueue's lock */
+    i = 0;
+    LIST_FOREACH(kn, &kq->kq_machports, kn_mp.entries) {
+        if (i == count || ready >= most)
+            break;
+        if (!mp_enabled(kn) || kn->kn_mp.copyout == kq->kq_copyout_gen)
+            continue;
+        if (fds[i++].revents & POLLIN) {
+            memset(&events[ready], 0, sizeof(events[ready]));
+            events[ready].events = EPOLLIN;
+            events[ready++].data.ptr = kn;
+        }
+    }
+    return (ready);
 }
 
 int
