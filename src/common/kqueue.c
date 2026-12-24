@@ -281,6 +281,30 @@ kqueue_closed_fd_cb(struct kqueue *kq, void *arg)
 		knote_delete_ident(filt, ev[0].ident);
 }
 
+// Which descriptors have ever had a knote (EVFILT_READ, WRITE, SOCK, VNODE, EXCEPT) since they were last closed: a bit
+// each, set before the knote is made. Most of what a program closes never had one, and then there is nothing to look for
+// in its kqueues. Descriptors past the table's end are always looked for.
+#define WATCHED_FDS 65536
+static unsigned int watched_fds[WATCHED_FDS / 32];
+
+void
+kqueue_fd_watched(uintptr_t fd)
+{
+	if (fd < WATCHED_FDS)
+		__atomic_fetch_or(&watched_fds[fd / 32], 1u << (fd % 32), __ATOMIC_SEQ_CST);
+}
+
+// Whether the descriptor may have knotes; it counts as closed from here on.
+static bool
+kqueue_fd_was_watched(int fd)
+{
+	if (fd < 0 || fd >= WATCHED_FDS)
+		return true;
+	unsigned int bit = 1u << (fd % 32);
+	return (__atomic_load_n(&watched_fds[fd / 32], __ATOMIC_SEQ_CST) & bit) != 0
+		&& (__atomic_fetch_and(&watched_fds[fd / 32], ~bit, __ATOMIC_SEQ_CST) & bit) != 0;
+}
+
 // this function is too expensive for how often it can be called (which is every time an FD is closed).
 // if possible, this should be optimized or, better yet, we should just completely refactor libkqueue so that
 // some of the things this function needs to do are no longer necessary (like walking through every single kqueue).
@@ -325,7 +349,8 @@ kqueue_closed_fd(int fd)
 	// we know it's not a kqueue FD (since kqueue_close() takes care of those),
 	// but it could be a fd inside a kqueue. Since we're creating duplicates of all fd's,
 	// we now have to walk through all known kqueues and remove the fd from them.
-	kqueue_foreach(kqueue_closed_fd_cb, ev);
+	if (kqueue_fd_was_watched(fd))
+		kqueue_foreach(kqueue_closed_fd_cb, ev);
 
 #ifdef DARLING
     __darling_kqueue_unregister_listen(fd);

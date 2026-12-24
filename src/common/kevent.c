@@ -197,6 +197,12 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
             // but at the moment it just confuses clients
             kn->kev.flags &= ~EV_VANISHED;
 
+            // (before the knote is there: a close() of the descriptor from now on looks for it)
+            bool of_fd = src->filter == EVFILT_READ || src->filter == EVFILT_WRITE || src->filter == EVFILT_SOCK
+                || src->filter == EVFILT_VNODE || src->filter == EVFILT_EXCEPT;
+            if (of_fd)
+                kqueue_fd_watched((uintptr_t) src->ident);
+
             // a filter can name the error, as -errno; any other failure is EBADF
             int created = filt->kn_create(filt, kn);
             if (created < 0) {
@@ -205,6 +211,9 @@ kevent_copyin_one(struct kqueue *kq, const struct kevent64_s *src)
                 return (-1);
             } 
             knote_insert(filt, kn);
+            // (and after: a close() that looked in between found nothing, and the next one is to look again)
+            if (of_fd)
+                kqueue_fd_watched((uintptr_t) src->ident);
             dbg_printf("created kevent %s", kevent_dump(src));
 
 /* XXX- FIXME Needs to be handled in kn_create() to prevent races */
