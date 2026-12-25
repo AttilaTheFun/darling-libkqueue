@@ -278,6 +278,7 @@ int         kevent_copyout(struct kqueue *, int, struct kevent64_s *, int);
 void 		kevent_free(struct kqueue *);
 const char *kevent_dump(const struct kevent64_s *);
 struct kqueue * kqueue_lookup(int);
+void        kqueue_fd_watched(uintptr_t);
 int         kqueue_validate(struct kqueue *);
 void        kqueue_addref(struct kqueue *);
 void        kqueue_delref(struct kqueue *);
