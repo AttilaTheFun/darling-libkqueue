@@ -52,16 +52,23 @@ struct signalfd_siginfo
  * that the tap adds 1 to per signal: data is the real count. The signalfd path
  * below (block the signal on the registering thread, read it from a signalfd)
  * missed every process-directed signal Linux delivered to another thread, and
- * reported 1 for any number; it stays for SIGCHLD (not routed through the
- * handler) and when there is no tap.
+ * reported 1 for any number; it stays for when there is no tap.
+ *
+ * SIGCHLD has a handler there only once it is asked for (__darling_sigexc_tap_child),
+ * and a program may well have it blocked on every thread, where XNU's kqueue
+ * still sees it: its knotes have a signalfd too, for a signal that stays pending.
  */
 extern int __darling_sigexc_add_tap(void (*tap)(int)) __attribute__((weak_import));
+extern void __darling_sigexc_tap_child(void) __attribute__((weak_import));
+extern int __darling_sigexc_child_has_handler(void) __attribute__((weak_import));
+#define DARWIN_SIGCHLD 20
 static int signalfd_add(int epfd, int sigfd, void *ptr);
 
 #define SIGTAP_MAX 128
 static struct {
     volatile int sig;  /* 0: free */
     volatile int fd;
+    volatile int pending_fd;  /* SIGCHLD: its signalfd, or -1 */
 } sigtap[SIGTAP_MAX];
 static volatile int sigtap_inflight;
 static volatile int sigtap_ok = -1;
@@ -88,6 +95,15 @@ sigtap_available(void)
     return sigtap_ok;
 }
 
+/* in a fork's child: it has none of its parent's knotes, and the numbers of their descriptors will be other files' */
+void
+sigtap_atfork(void)
+{
+    sigtap_inflight = 0;
+    for (int i = 0; i < SIGTAP_MAX; i++)
+        sigtap[i].sig = 0;
+}
+
 static int
 sigtap_slot(int fd)
 {
@@ -97,11 +113,49 @@ sigtap_slot(int fd)
     return -1;
 }
 
+/* a signalfd in the epoll set beside the eventfd, for SIGCHLD where no thread takes it */
+static int
+sigtap_watch_pending(int epfd, void *ptr)
+{
+    struct epoll_event ev;
+    sigset_t sigmask;
+
+    sigemptyset(&sigmask);
+    sigaddset(&sigmask, DARWIN_SIGCHLD);
+    int fd = signalfd(-1, &sigmask, SFD_NONBLOCK);
+    if (fd < 0)
+        return -1;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    memset(&ev, 0, sizeof(ev));
+    ev.events = EPOLLIN | EPOLLET;  /* once for each signal: a thread may be about to take it */
+    ev.data.ptr = ptr;
+    if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+        (void) __close_for_kqueue(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* a pending SIGCHLD, unless a handler of the program's is still going to run for it: 1 or 0 */
+static int
+sigtap_take_pending(int slot)
+{
+    struct signalfd_siginfo sig;
+    sigset_t blocked;
+
+    if (sigtap[slot].pending_fd < 0)
+        return 0;
+    if (__darling_sigexc_child_has_handler()
+            && (sigprocmask(SIG_BLOCK, NULL, &blocked) != 0 || !sigismember(&blocked, DARWIN_SIGCHLD)))
+        return 0;
+    return read(sigtap[slot].pending_fd, &sig, sizeof(sig)) == sizeof(sig);
+}
+
 /* an eventfd in the epoll set, counted by the tap; -1 when not possible */
 static int
 sigtap_create(int epfd, void *ptr, int signum)
 {
-    if (signum == 20 /* SIGCHLD */ || !sigtap_available())
+    if (!sigtap_available() || (signum == DARWIN_SIGCHLD && __darling_sigexc_tap_child == NULL))
         return -1;
     int fd = eventfd(0, 0);
     if (fd < 0)
@@ -111,6 +165,7 @@ sigtap_create(int epfd, void *ptr, int signum)
     for (int i = 0; i < SIGTAP_MAX; i++) {
         if (__sync_bool_compare_and_swap(&sigtap[i].sig, 0, -1)) {  /* claimed, not yet live */
             sigtap[i].fd = fd;
+            sigtap[i].pending_fd = -1;
             if (signalfd_add(epfd, fd, ptr) < 0) {
                 sigtap[i].fd = -1;
                 sigtap[i].sig = 0;
@@ -118,6 +173,11 @@ sigtap_create(int epfd, void *ptr, int signum)
             }
             __sync_synchronize();
             sigtap[i].sig = signum;
+            if (signum == DARWIN_SIGCHLD) {
+                sigtap[i].pending_fd = sigtap_watch_pending(epfd, ptr);
+                (void) sigtap_take_pending(i);  /* (from before the knote) */
+                __darling_sigexc_tap_child();
+            }
             return fd;
         }
     }
@@ -133,6 +193,9 @@ sigtap_release(int slot)
     while (sigtap_inflight != 0)
         sched_yield();      /* a tap on another thread may still hold the fd */
     sigtap[slot].fd = -1;
+    if (sigtap[slot].pending_fd >= 0)
+        (void) __close_for_kqueue(sigtap[slot].pending_fd);  /* (and out of the epoll set) */
+    sigtap[slot].pending_fd = -1;
     __sync_synchronize();
     sigtap[slot].sig = 0;
 }
@@ -223,9 +286,10 @@ evfilt_signal_copyout(struct kevent64_s *dst, struct knote *src, void *x UNUSED)
 
     sigfd = src->kdata.kn_signalfd;
 
-    if (sigfd >= 0 && sigtap_slot(sigfd) >= 0) {
+    int slot = sigfd >= 0 ? sigtap_slot(sigfd) : -1;
+    if (slot >= 0) {
         uint64_t n = 0;
-        if (read(sigfd, &n, sizeof(n)) != sizeof(n) || n == 0) {
+        if ((read(sigfd, &n, sizeof(n)) != sizeof(n) || n == 0) && (n = sigtap_take_pending(slot)) == 0) {
             dst->filter = EVFILT_DROP;  /* consumed by another thread's copyout: no event */
             return (0);
         }

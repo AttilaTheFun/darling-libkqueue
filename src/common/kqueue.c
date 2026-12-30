@@ -26,6 +26,7 @@
 
 #ifdef DARLING
 #include "../darling/listenregistry.h"
+void sigtap_atfork(void); /* linux/signal.c */
 // the hooks libsystem_kernel calls (kqueue_close(), kqueue_closed_fd(), kqueue_dup(), kqueue_socket_changed())
 #include <darling/emulation/linux_premigration/ext/for-libkqueue.h>
 #endif
@@ -478,6 +479,7 @@ void VISIBLE kqueue_atfork_child_reset(void)
 	pthread_mutex_init(&kq_mtx, NULL);
 #ifdef DARLING
 	__darling_kqueue_listenregistry_atfork();
+	sigtap_atfork();
 #endif
 	if (kqmap != NULL)
 		map_foreach(kqmap, _kqueue_child_forget_cb, NULL);
