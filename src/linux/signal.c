@@ -73,18 +73,25 @@ static struct {
 static volatile int sigtap_inflight;
 static volatile int sigtap_ok = -1;
 
+/* tells the knotes of a signal, but for the one in a slot (-1: none) */
 static void
-sigtap_fire(int sig)
+sigtap_tell(int sig, int but)
 {
     __sync_fetch_and_add(&sigtap_inflight, 1);
     for (int i = 0; i < SIGTAP_MAX; i++) {
-        if (sigtap[i].sig == sig) {
+        if (i != but && sigtap[i].sig == sig) {
             int fd = sigtap[i].fd;
             uint64_t one = 1;
             if (fd >= 0 && write(fd, &one, sizeof(one)) < 0) {}
         }
     }
     __sync_fetch_and_sub(&sigtap_inflight, 1);
+}
+
+static void
+sigtap_fire(int sig)
+{
+    sigtap_tell(sig, -1);
 }
 
 static int
@@ -148,7 +155,10 @@ sigtap_take_pending(int slot)
     if (__darling_sigexc_child_has_handler()
             && (sigprocmask(SIG_BLOCK, NULL, &blocked) != 0 || !sigismember(&blocked, DARWIN_SIGCHLD)))
         return 0;
-    return read(sigtap[slot].pending_fd, &sig, sizeof(sig)) == sizeof(sig);
+    if (read(sigtap[slot].pending_fd, &sig, sizeof(sig)) != sizeof(sig))
+        return 0;
+    sigtap_tell(DARWIN_SIGCHLD, slot);  /* (it is gone for the others, who hear of it this way) */
+    return 1;
 }
 
 /* an eventfd in the epoll set, counted by the tap; -1 when not possible */
